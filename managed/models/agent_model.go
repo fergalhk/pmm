@@ -17,7 +17,9 @@ package models
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -31,6 +33,8 @@ import (
 	"github.com/AlekSi/pointer"
 	"github.com/go-sql-driver/mysql"
 	"github.com/lib/pq"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/reform.v1"
 
 	"github.com/percona/pmm/managed/utils/crypto/bcrypt"
@@ -95,8 +99,8 @@ func GetRTAAgentTypes() []AgentType {
 var v2_42 = version.MustParse("2.42.0-0")
 
 // PMMServerAgentID is a special Agent ID representing pmm-agent on PMM Server.
-// It takes the value of "pmm-server" in regular non-HA setups, while in Active/Active HA setups
-// it is set to the actual pmm-agent's Agent ID, which is a UUID.
+// It takes the value of "pmm-server" in non-HA setups, while in HA setups it is set to the actual
+// pmm-agent's Agent ID, which is a UUID.
 var PMMServerAgentID = string("pmm-server")
 
 // AgentConfigFilePath is the default path to pmm-agent config file; it changes to /srv in HA setups.
@@ -157,6 +161,7 @@ func (c QANOptions) IsEmpty() bool {
 type AWSOptions struct {
 	AWSAccessKey               string `json:"aws_access_key"`
 	AWSSecretKey               string `json:"aws_secret_key"`
+	AWSRoleARN                 string `json:"aws_role_arn"`
 	RDSBasicMetricsDisabled    bool   `json:"rds_basic_metrics_disabled"`
 	RDSEnhancedMetricsDisabled bool   `json:"rds_enhanced_metrics_disabled"`
 }
@@ -171,8 +176,32 @@ func (c *AWSOptions) Scan(src any) error { return jsonScan(c, src) }
 func (c AWSOptions) IsEmpty() bool {
 	return c.AWSAccessKey == "" &&
 		c.AWSSecretKey == "" &&
+		c.AWSRoleARN == "" &&
 		!c.RDSBasicMetricsDisabled &&
 		!c.RDSEnhancedMetricsDisabled
+}
+
+// CredentialsKey returns a stable identifier for the AWS identity these options resolve to.
+// For static keys it returns the access key unchanged, preserving existing group IDs. A role
+// ARN is hashed because this value becomes a path component on the pmm-agent side.
+func (c AWSOptions) CredentialsKey() string {
+	if c.AWSAccessKey != "" {
+		return c.AWSAccessKey
+	}
+	if c.AWSRoleARN != "" {
+		sum := sha256.Sum256([]byte(c.AWSRoleARN))
+		return "role-" + hex.EncodeToString(sum[:])[:16]
+	}
+	return ""
+}
+
+// Validate returns an error if the AWS options are mutually inconsistent.
+func (c AWSOptions) Validate() error {
+	if c.AWSRoleARN != "" && (c.AWSAccessKey != "" || c.AWSSecretKey != "") {
+		return status.Error(codes.InvalidArgument, "Both AWS role ARN and AWS access key/secret key are set; they are mutually exclusive.")
+	}
+
+	return nil
 }
 
 // AzureOptions represents structure for special Azure options.
